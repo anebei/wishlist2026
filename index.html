@@ -187,6 +187,13 @@ h2 { font: 700 1.3rem/1.2 var(--display); margin: 0; overflow-wrap: anywhere; }
   content: ""; width: 18px; height: 18px; border-radius: 50%; border: 2px solid var(--berry); flex: none;
 }
 .owner-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: 2px; margin-left: -10px; border-top: 1px dashed var(--line); padding-top: 6px; }
+.move { display: flex; gap: 6px; margin-left: auto; }
+.move button {
+  width: 38px; height: 36px; padding: 0; border-radius: 8px; border: 1px solid var(--line);
+  background: var(--paper); color: var(--ink); font-size: 1.1rem; line-height: 1; cursor: pointer;
+}
+.move button:hover:not([disabled]) { border-color: var(--berry); color: var(--berry); }
+.move button[disabled] { opacity: .3; cursor: default; }
 .stamp {
   justify-self: start; padding: 2px 10px; border-radius: 5px; font-weight: 600; font-size: .875rem;
   background: var(--ok-bg); color: var(--ok-ink); font-variant-numeric: tabular-nums;
@@ -497,6 +504,7 @@ const T = {
     type: 'Typ přání', typeAll: 'Všechno', typeSpecific: 'Konkrétní produkty', typeAny: 'Nekonkrétní přání',
     priceMin: 'Cena od (Kč)', priceMax: 'Cena do (Kč)', filterReset: 'Zrušit filtry',
     noMatch: 'Tomuto rozmezí teď nic neodpovídá', noMatchBody: 'Zkuste upravit filtry. Při zadané ceně se zobrazují jen přání, která mají cenu - ta bez ní nejsou vidět.',
+    moveUp: 'Posunout výš', moveDown: 'Posunout níž', orderFailed: 'Pořadí se nepodařilo uložit. Zkuste to znovu.',
     joyTitle: 'Malé radosti', joyLede: 'Další a méně specifická přání do pár stovek, která může splnit kdokoli a která mohou být splněna i vícekrát.', joyPrice: 'cena je na Ježíškovi',
     addJoy: 'Přidat malou radost', newJoy: 'Nová malá radost', editJoy: 'Upravit malou radost', joyName: 'Co by mě potěšilo',
     joinCount: 'Splněno:', undo: 'Vzít zpět', qtyLess: 'Ubrat', qtyMore: 'Přidat', qty: 'Počet', restoreJoy: 'Vynulovat počet',
@@ -547,6 +555,15 @@ async function call(action, payload = {}) {
   return data;
 }
 
+/* Puts the given items in the given order, in the places they already take up among all items. */
+function reorderSlots(items, ids) {
+  const wanted = [...new Set(ids)].filter(id => items.some(item => item.id === id));
+  const slots = items.map((item, i) => wanted.includes(item.id) ? i : -1).filter(i => i >= 0);
+  const result = [...items];
+  slots.forEach((slot, n) => { result[slot] = items.find(item => item.id === wanted[n]); });
+  return result;
+}
+
 /* Runs the same actions as Code.gs inside this browser until API_URL is set. */
 let demoMemory = null;
 function demoLoad() {
@@ -583,7 +600,7 @@ function demo(action, req) {
     const owner = extra && extra.token ? true : isOwner;
     return { ok: true, owner, items: owner ? [...items] : items.filter(i => i.status === 'open'), ...extra };
   };
-  if (['add', 'update', 'remove', 'restore'].includes(action) && !isOwner) throw new Error('session_expired');
+  if (['add', 'update', 'remove', 'restore', 'reorder'].includes(action) && !isOwner) throw new Error('session_expired');
   switch (action) {
     case 'list': return reply();
     case 'login':
@@ -610,6 +627,11 @@ function demo(action, req) {
       return reply();
     case 'update': Object.assign(find(req.id), clean(req.item)); return reply();
     case 'remove': find(req.id); items.splice(items.findIndex(i => i.id === req.id), 1); return reply();
+    case 'reorder': {
+      const sorted = reorderSlots(items, req.ids || []);
+      items.splice(0, items.length, ...sorted);
+      return reply();
+    }
     case 'restore': { const item = find(req.id); item.status = 'open'; item.bought = ''; item.joined = 0; return reply(); }
     default: throw new Error('bad_input');
   }
@@ -716,7 +738,7 @@ function apply(data) {
 
 let lastSnapshot = '', fxRunning = false;
 async function refresh({ quiet = false } = {}) {
-  if (quiet && fxRunning) return;
+  if (quiet && (fxRunning || orderBusy())) return;
   try {
     const data = await call('list');
     const snapshot = JSON.stringify([data.owner, data.items]);
@@ -799,7 +821,7 @@ function stepper(item) {
   return box;
 }
 
-function card(item, archive) {
+function card(item, archive, movable) {
   const joy = item.kind === 'joy';
   const bought = item.status === 'bought' || archive;
   const safeLink = (item.specific || joy) && /^https?:\/\//i.test(item.link) ? item.link : '';
@@ -843,7 +865,8 @@ function card(item, archive) {
       bought
         ? el('button', { type: 'button', class: 'btn quiet', textContent: t(joy ? 'restoreJoy' : 'restore'), onclick: e => restore(item, e.currentTarget) })
         : el('button', { type: 'button', class: 'btn quiet', textContent: t('edit'), onclick: () => openForm(item) }),
-      el('button', { type: 'button', class: 'btn quiet', textContent: t('remove'), onclick: () => openDelete(item) })));
+      el('button', { type: 'button', class: 'btn quiet', textContent: t('remove'), onclick: () => openDelete(item) }),
+      movable ? moveButtons(item, movable) : null));
   }
   const row = el('li', { class: 'item' }, tag);
   row.dataset.id = item.id;
@@ -897,7 +920,7 @@ function render() {
   $('demoNotice').textContent = t('demo');
   $('demoNotice').hidden = !!API_URL;
   $('oldBackend').textContent = t('oldBackend');
-  $('oldBackend').hidden = !(API_URL && state.owner && state.backend !== 5);
+  $('oldBackend').hidden = !(API_URL && state.owner && state.backend !== 6);
 
   document.querySelectorAll('[data-t]').forEach(node => { node.textContent = t(node.dataset.t); });
   document.querySelectorAll('[data-ph]').forEach(node => { node.placeholder = t(node.dataset.ph); });
@@ -924,8 +947,10 @@ function render() {
   $('filters').hidden = onBoughtTab || !open.length;
   $('filtersFoot').hidden = !filtering;
   $('filterCount').textContent = `Zobrazeno ${shown.length} z ${open.length}`;
-  $('list').replaceChildren(...shown.map(item => card(item, onBoughtTab)));
-  $('joyList').replaceChildren(...joys.map(item => card(item)));
+  const wishesMovable = state.owner && !onBoughtTab && !filtering ? shown : null;
+  $('list').replaceChildren(...shown.map(item => card(item, onBoughtTab, wishesMovable)));
+  $('joyList').replaceChildren(...joys.map(item => card(item, false, state.owner ? joys : null)));
+  restoreMoveFocus();
   $('joys').hidden = onBoughtTab || !state.loaded || (!joys.length && !state.owner);
   $('addJoyBtn').hidden = !state.owner;
 
@@ -1140,6 +1165,66 @@ async function undoJoy(item, button) {
       toast(t('tLeft'));
     } catch (err) { toast(errorText(err)); }
   });
+}
+
+/* ---------- Changing the order ---------- */
+
+const orderQueue = {};
+let orderTimer = null, orderSaving = 0, orderVersion = 0, moveFocus = null;
+const orderBusy = () => orderSaving > 0 || Object.keys(orderQueue).length > 0;
+
+function moveButtons(item, list) {
+  const index = list.indexOf(item);
+  const button = (dir, symbol, label, disabled) => {
+    const node = el('button', { type: 'button', textContent: symbol, title: t(label), ariaLabel: `${t(label)}: ${item.name}`, disabled,
+      onclick: () => move(item, list, dir) });
+    node.dataset.move = dir;
+    return node;
+  };
+  return el('div', { class: 'move' },
+    button('up', '↑', 'moveUp', index <= 0),
+    button('down', '↓', 'moveDown', index >= list.length - 1));
+}
+
+function move(item, list, dir) {
+  const ids = list.map(entry => entry.id);
+  const from = ids.indexOf(item.id), to = from + (dir === 'up' ? -1 : 1);
+  if (from < 0 || to < 0 || to >= ids.length) return;
+  [ids[from], ids[to]] = [ids[to], ids[from]];
+  state.items = reorderSlots(state.items, ids);
+  orderQueue[item.kind === 'joy' ? 'joys' : 'wishes'] = ids;
+  orderVersion++;
+  moveFocus = { id: item.id, dir };
+  render();
+  clearTimeout(orderTimer);
+  orderTimer = setTimeout(saveOrder, 700);
+}
+
+function restoreMoveFocus() {
+  if (!moveFocus) return;
+  const row = document.querySelector(`.item[data-id="${CSS.escape(moveFocus.id)}"]`);
+  const buttons = row ? [...row.querySelectorAll('.move button')] : [];
+  const target = buttons.find(b => b.dataset.move === moveFocus.dir && !b.disabled) || buttons.find(b => !b.disabled);
+  if (target) target.focus({ preventScroll: true });
+  moveFocus = null;
+}
+
+async function saveOrder() {
+  const lists = Object.values(orderQueue);
+  Object.keys(orderQueue).forEach(key => delete orderQueue[key]);
+  const version = orderVersion;
+  orderSaving++;
+  try {
+    let data;
+    for (const ids of lists) data = await call('reorder', { ids });
+    if (data && version === orderVersion && orderSaving === 1 && !Object.keys(orderQueue).length) apply(data);
+  } catch (err) {
+    toast(err.message === 'session_expired' ? errorText(err) : t('orderFailed'));
+    if (err.message === 'session_expired') expire();
+    else setTimeout(() => refresh(), 0);
+  } finally {
+    orderSaving--;
+  }
 }
 
 function expire() {
